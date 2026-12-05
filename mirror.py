@@ -46,8 +46,8 @@ TZ = ZoneInfo(os.environ.get("TZ", "Europe/Oslo"))
 PORT = int(os.environ.get("PORT", "8080"))
 # Empty means AnkiWeb. Set it to a self-hosted sync server URL (before `login`) to mirror that instead.
 ENDPOINT = os.environ.get("SYNC_ENDPOINT") or None
-DAILY_DAYS = 365  # how much per-day history goes into stats.json
 MATURE_IVL = 21  # days; Anki's definition of a mature card
+CARD_STATES = ("new", "learning", "young", "mature", "suspended")
 
 log = logging.getLogger("anki-mirror")
 
@@ -186,6 +186,49 @@ def sync_once() -> bool:
 # --- stats -----------------------------------------------------------------------------
 
 
+class Group:
+    """Review and card stats for a set of cards: the whole collection or one top-level deck."""
+
+    def __init__(self) -> None:
+        self.reviews: Counter[date] = Counter()
+        self.seconds: Counter[date] = Counter()
+        self.passed = {"young": 0, "mature": 0}
+        self.answered = {"young": 0, "mature": 0}
+        self.cards = dict.fromkeys(CARD_STATES, 0)
+
+    def to_json(self, today: date) -> dict:
+        days = sorted(self.reviews)
+        longest = run = 0
+        for i, day in enumerate(days):
+            run = run + 1 if i and days[i - 1] == day - timedelta(days=1) else 1
+            longest = max(longest, run)
+        # the current streak survives until the end of today, even if today has no reviews yet
+        current, day = 0, today if self.reviews[today] else today - timedelta(days=1)
+        while self.reviews[day]:
+            current, day = current + 1, day - timedelta(days=1)
+        return {
+            "reviews": sum(self.reviews.values()),
+            "hours": round(sum(self.seconds.values()) / 3600, 1),
+            "daysStudied": len(days),
+            "streak": {"current": current, "longest": longest},
+            "cards": {**self.cards, "total": sum(self.cards.values())},
+            "retention30d": {g: round(self.passed[g] / n, 4) if (n := self.answered[g]) else None
+                             for g in self.answered},
+            # one row per day with reviews: [date, reviews, minutes]
+            "daily": [[d.isoformat(), self.reviews[d], round(self.seconds[d] / 60, 1)] for d in days],
+        }
+
+
+def card_state(queue: int, ctype: int, ivl: int) -> str:
+    if queue == -1:
+        return "suspended"
+    if ctype == 0:
+        return "new"
+    if ctype in (1, 3):
+        return "learning"
+    return "mature" if ivl >= MATURE_IVL else "young"
+
+
 def export_stats(col: Collection) -> dict:
     rollover = col.get_preferences().scheduling.rollover  # Anki's day starts at this hour
 
@@ -195,63 +238,45 @@ def export_stats(col: Collection) -> dict:
     today = anki_day(int(time.time() * 1000))
     month_ago_ms = int((time.time() - 30 * 86400) * 1000)
 
-    reviews: Counter[date] = Counter()
-    seconds: Counter[date] = Counter()
-    passed = {"young": 0, "mature": 0}
-    total = {"young": 0, "mature": 0}
-    # ease 0 marks entries that are not real answers (manual rescheduling, set due date, ...)
-    for rid, ease, kind, ms, last_ivl in col.db.execute(
-        "select id, ease, type, time, lastIvl from revlog where ease > 0"
+    # Each card counts towards its top-level deck ("Korean::Grammar::..." -> "Korean");
+    # cards in a filtered deck count towards their home deck.
+    top_level = {d.id: d.name.split("::")[0] for d in col.decks.all_names_and_ids()}
+    collection = Group()
+    decks: dict[str, Group] = {}
+    card_deck: dict[int, Group] = {}
+    for cid, did, queue, ctype, ivl in col.db.execute(
+        "select id, case when odid != 0 then odid else did end, queue, type, ivl from cards"
+    ):
+        deck = decks.setdefault(top_level.get(did, "?"), Group())
+        card_deck[cid] = deck
+        state = card_state(queue, ctype, ivl)
+        collection.cards[state] += 1
+        deck.cards[state] += 1
+
+    # ease 0 marks entries that are not real answers (manual rescheduling, set due date, ...).
+    # Reviews of deleted cards count towards the collection only.
+    for cid, rid, ease, kind, ms, last_ivl in col.db.execute(
+        "select cid, id, ease, type, time, lastIvl from revlog where ease > 0"
     ):
         day = anki_day(rid)
-        reviews[day] += 1
-        seconds[day] += ms / 1000
-        if kind == 1 and rid >= month_ago_ms:  # review of a graduated card in the last 30 days
-            group = "mature" if last_ivl >= MATURE_IVL else "young"
-            total[group] += 1
-            passed[group] += ease > 1
+        for group in (collection, card_deck.get(cid)):
+            if group is None:
+                continue
+            group.reviews[day] += 1
+            group.seconds[day] += ms / 1000
+            if kind == 1 and rid >= month_ago_ms:  # review of a graduated card in the last 30 days
+                age = "mature" if last_ivl >= MATURE_IVL else "young"
+                group.answered[age] += 1
+                group.passed[age] += ease > 1
 
-    days = sorted(reviews)
-    longest = run = 0
-    for i, day in enumerate(days):
-        run = run + 1 if i and days[i - 1] == day - timedelta(days=1) else 1
-        longest = max(longest, run)
-    # the current streak survives until the end of today, even if today has no reviews yet
-    current, day = 0, today if reviews[today] else today - timedelta(days=1)
-    while reviews[day]:
-        current, day = current + 1, day - timedelta(days=1)
-
-    cards = dict(col.db.all(
-        f"""select case
-                when queue = -1 then 'suspended'
-                when type = 0 then 'new'
-                when type in (1, 3) then 'learning'
-                when ivl >= {MATURE_IVL} then 'mature'
-                else 'young' end, count()
-            from cards group by 1"""
-    ))
-
-    start = today - timedelta(days=DAILY_DAYS - 1)
     return {
         "syncedAt": now().isoformat(),
         "timezone": str(TZ),
         "rolloverHour": rollover,
-        "totals": {
-            "reviews": sum(reviews.values()),
-            "hours": round(sum(seconds.values()) / 3600, 1),
-            "daysStudied": len(days),
-            "notes": col.note_count(),
-            "cards": col.card_count(),
-        },
-        "today": {"date": today.isoformat(), "reviews": reviews[today],
-                  "minutes": round(seconds[today] / 60, 1)},
-        "streak": {"current": current, "longest": longest},
-        "cards": {k: cards.get(k, 0) for k in ("new", "learning", "young", "mature", "suspended")},
-        "retention30d": {g: round(passed[g] / total[g], 4) if total[g] else None for g in total},
-        "daily": [
-            {"date": d.isoformat(), "reviews": reviews[d], "minutes": round(seconds[d] / 60, 1)}
-            for d in days if d >= start
-        ],
+        "today": today.isoformat(),
+        "notes": col.note_count(),
+        "collection": collection.to_json(today),
+        "decks": {name: group.to_json(today) for name, group in sorted(decks.items())},
     }
 
 

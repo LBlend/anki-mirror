@@ -19,8 +19,10 @@ because nothing changes the mirror's collection.
 No port is published. The container joins the `website_default` network, so only the website
 reaches it:
 
-- `http://anki-mirror:8080/stats.json`: totals, today, streak, card states, 30-day
-  retention, reviews per day for the last year. No deck names or card content.
+- `http://anki-mirror:8080/stats.json`: stats for the whole collection (`collection`) and
+  for each top-level deck (`decks`, keyed by deck name): reviews, hours, streaks, card states,
+  30-day retention and every day with reviews as `[date, reviews, minutes]`. Days follow Anki's
+  rollover hour. No card content. The website decides which decks it shows.
 - `http://anki-mirror:8080/health`: 503 when logged in but no successful sync for
   25 hours. The Docker health check uses this, so `health-check.sh` reports it.
 
