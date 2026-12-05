@@ -1,0 +1,18 @@
+services:
+  anki-mirror:
+    build: .
+    container_name: anki-mirror
+    restart: always
+    environment:
+      TZ: Europe/Oslo
+      SYNC_INTERVAL_HOURS: "12"
+    volumes:
+      - ./data:/data
+    # No published ports: only the website reaches it, as http://anki-mirror:8080/stats.json
+    networks:
+      - website
+
+networks:
+  website:
+    name: website_default
+    external: true
